@@ -73,7 +73,16 @@ jobs:
     timeout-minutes: 75
 
     steps:
+      # Check out the branch tip, not the trigger-time SHA (checkout's default).
+      # The dispatch and the fallback schedule sometimes fire for the same slot;
+      # the concurrency group queues the second run, but it used to check out
+      # the commit from before the first run saved state/seen.json, so it
+      # re-sent the same digest and then failed its push on a rebase conflict
+      # (Dec 1 AM, Dec 7 PM 2026). Fetching main once the job starts, which is
+      # after the lock frees, lets due_slot see the slot was already sent.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
 
       - uses: actions/setup-python@v5
         with:
