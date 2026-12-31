@@ -1,13 +1,14 @@
 # Job Digest
 
-Scrapes seven job sources twice a day, keeps only postings you have never been
+Scrapes seven job sources once a day, keeps only postings you have never been
 sent, deduplicates across sources, and emails you one digest where every entry
 is a **direct link to the employer's application page**.
 
-Sends at **7:00 AM** and **7:00 PM** in your configured timezone, on the
-minute — the run starts ~25 minutes early, does all the scraping and rendering,
-then holds the finished email until the target time (GitHub Actions cron drifts
-10-50 minutes, so firing at 7:00 and hoping does not work).
+Sends at **8:00 PM** in your configured timezone, on the minute. An external
+cron (cron-job.org) triggers the workflow at **7:47 PM ET**; the run scrapes and
+renders, then holds the finished email until 8:00. GitHub's own cron is only a
+fallback — it drifts 10-50 minutes and sometimes drops triggers entirely. If
+you change `send_hours`, move the cron-job.org time with it.
 
 ## Sources
 
@@ -30,7 +31,7 @@ the application page.
 
 ## Setup
 
-### 1. Push to a private GitHub repo
+### 1. Push to a GitHub repo
 
 ```bash
 cd "job email"
@@ -53,19 +54,20 @@ copy the 16-character value.
 | `GMAIL_USER` | your Gmail address (the sender) |
 | `GMAIL_APP_PASSWORD` | the 16-character app password |
 | `RECIPIENT` | where the digest goes |
+| `ANTHROPIC_API_KEY` | for the employer judge (optional — without it, tier list only) |
 
 ### 4. Set your timezone
 
 In `config/sources.yaml`:
 
 ```yaml
-timezone: America/Los_Angeles   # or America/New_York, America/Chicago, ...
-send_hours: [9, 19]
+timezone: America/New_York   # or America/Los_Angeles, America/Chicago, ...
+send_hours: [20]             # at most one hour before noon and one after
 ```
 
-The workflow already fires at every UTC hour that could be 9 AM or 7 PM in any
-continental US timezone, in either DST state, and the script decides which one
-actually counts. **You do not need to edit the cron** when you change timezone.
+The primary trigger is cron-job.org, which is timezone-aware. The fallback
+GitHub cron in `digest.yml` covers the 8 PM Eastern window in both DST states;
+edit it if you move far from Eastern.
 
 ### 5. Trigger the first run
 
@@ -89,7 +91,9 @@ python -m src.main --migrate-keys --dry-run  # preview a dedup-key migration
 pytest -q                                 # the full suite
 ```
 
-`--test-email` needs the three env vars set locally:
+`--judge-employers` and the employer judge need Anthropic credentials:
+`ant auth login` (or set `ANTHROPIC_API_KEY`). `--test-email` needs the three
+env vars set locally:
 
 ```bash
 export GMAIL_USER=you@gmail.com GMAIL_APP_PASSWORD='xxxx xxxx xxxx xxxx' RECIPIENT=you@gmail.com
@@ -210,8 +214,17 @@ Three independent stages, deliberately kept apart:
   "Data Scientist Intern" go.
 - `config/employers.yaml` asks **is this employer worth it?** The bar is "at
   least as good a resume line as the Capital One SWE internship already in
-  hand". Unlisted companies are dropped silently and never mentioned in the
-  email.
+  hand". Three outcomes:
+  - **Tier list** (`employers:`) — guaranteed, main section.
+  - **`exclude:`** — never sent.
+  - **Anyone else** — judged once by Claude (`src/employer_judge.py`), strictly:
+    if unsure, no. A "yes" goes in its own section, *Not on your list — judged
+    ≥ Capital One*, with the reason. Verdicts are cached in
+    `state/employer_verdicts.json` and never flip; delete an entry to re-judge.
+    Needs the `ANTHROPIC_API_KEY` repo secret. Without it (or if the API is
+    down) the digest still sends, tier-list only, and the unjudged companies
+    wait for the next run. `python -m src.main --judge-employers` fills the
+    cache in one go and prints every verdict.
 
 The `relevance:` rules run in a fixed order — `block_*` (not a job posting at
 all) → `require_titles` (the title must name a SWE role; "SWE Intern, ML
@@ -235,8 +248,8 @@ python -m src.main --audit-filter --from tests/fixtures/live_jobs.json   # offli
 
 The `SAVED` section of that report lists every posting `allow_titles` rescued —
 the best place to spot an over-broad rule. The `UNLISTED` section ranks the
-companies `employers.yaml` dropped that had a SWE posting — skim it now and then
-for one worth adding.
+companies not on the tier list that had a SWE posting, with each one's cached
+judge verdict — skim it for a company to promote or veto.
 
 ### Deduplication keys
 

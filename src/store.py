@@ -11,8 +11,16 @@ Three behaviours here exist to prevent specific, real failure modes:
 * First-run guard -- if the store is missing or empty, the caller seeds it and
   sends a short summary instead of ~1,600 links.
 * Pruning -- entries older than the retention window are dropped so the file
-  does not grow without bound. The window is far longer than any posting stays
-  open, so pruning cannot resurrect a live job.
+  does not grow without bound.
+
+  The window is measured from when a key was FIRST seen, and that stamp is
+  never refreshed, so it must outlast the longest-lived posting. It was 180
+  days, on the belief that nothing stays open that long -- false for these
+  lists: Summer internships posted in July are still open the following
+  spring. Measured 2026-12-31 against the live scrape, 180 days would have
+  re-sent ~58 already-emailed postings by Feb 1 and ~146 by Apr 1. 400 days
+  covers a full recruiting cycle; the file is ~2 MB for 21k keys, so the
+  extra growth is harmless.
 """
 
 from __future__ import annotations
@@ -26,7 +34,7 @@ from pathlib import Path
 
 log = logging.getLogger(__name__)
 
-RETENTION_DAYS = 180
+RETENTION_DAYS = 400
 
 
 class SeenStore:

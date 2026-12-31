@@ -4,13 +4,18 @@
 # Edit this file to change what gets scraped. Everything else is code.
 # ============================================================================
 
-# Your timezone. The digest sends at 07:00 and 19:00 local to this zone.
+# Your timezone. The digest sends at 20:00 local to this zone.
 # GitHub Actions cron is UTC-only, so main.py gates on this value instead.
 # Examples: America/Los_Angeles, America/New_York, America/Chicago, America/Denver
 timezone: America/New_York
 
-# Local hours (24h) at which a digest should LAND in the inbox.
-send_hours: [7, 19]
+# Local hours (24h) at which a digest should LAND in the inbox. At most one
+# before noon (the AM slot) and one after (PM).
+#
+# One a day since 2026-12-31: [7, 19] -> [20]. Two a day was more email than
+# the volume needed. The external trigger (cron-job.org) fires at 19:47 ET to
+# land inside the 19:35 prep window -- it must move if this hour does.
+send_hours: [20]
 
 schedule:
   # How early a run may start. GitHub Actions cron drifts 10-50 minutes, so the
@@ -25,8 +30,9 @@ schedule:
 
   # When a window gives up. Without these the morning window ran until the
   # evening one opened, so a morning of dropped triggers could deliver a
-  # "morning" digest at 5pm. Past the deadline the slot is skipped and the
-  # evening digest picks up its jobs -- they are still new, so nothing is lost.
+  # "morning" digest at 5pm. Past the deadline the window closes, and
+  # late_send below takes over. am_deadline is unused while send_hours has no
+  # morning hour; it is kept so going back to two sends is a one-line change.
   am_deadline: "12:00"
   pm_deadline: "23:30"
 
@@ -79,6 +85,18 @@ dedup:
 # obvious new-grad titles ("New Grad", "Graduate Program", "Associate", ...) are
 # dropped. Set false to also receive new-grad and entry-level roles.
 intern_only: true
+
+# ----------------------------------------------------------------------------
+# Employer judge -- companies NOT on config/employers.yaml
+#
+# Each unlisted company with a SWE internship is judged once, strictly, against
+# the Capital One bar (src/employer_judge.py); "yes" postings get their own
+# email section. Verdicts are cached in state/employer_verdicts.json. Needs the
+# ANTHROPIC_API_KEY repo secret; without it the digest still sends, tier-list
+# only, with a footer note. false = tier list only, no API calls.
+# ----------------------------------------------------------------------------
+employer_judge:
+  enabled: true
 
 # ----------------------------------------------------------------------------
 # Relevance -- is this a SOFTWARE job? (intern_only above asks a different
@@ -538,9 +556,14 @@ linkedin:
   enabled: true
   keywords: software engineer intern
   f_E: "1"          # experience level: internship
-  f_TPR: r86400     # posted in last 24h
+  # 48h, not 24h, since the digest went to once a day (2026-12-31). With one
+  # run a day a 24h window leaves no overlap, so a single throttled run lost a
+  # whole day of LinkedIn postings. Repeats are absorbed by dedup.
+  f_TPR: r172800    # posted in last 48h
   sort_by: DD       # most recent first
-  max_pages: 6      # 25 results per page
+  # LinkedIn returns ~10 cards per page, not 25, so 6 pages was a hard cap of
+  # 60 -- every run hit it. A 429 stops paging and keeps what was fetched.
+  max_pages: 12
   # No geo filter was being sent at all, so results were worldwide. geoId is
   # the parameter LinkedIn actually filters on; 103644278 is the United States.
   location: "United States"

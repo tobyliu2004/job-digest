@@ -2,14 +2,16 @@
 
 relevance.py judges the ROLE. This judges the COMPANY, against the curated list
 in config/employers.yaml: the bar is "at least as good a resume line as the
-Capital One SWE internship already in hand". Anything unlisted is dropped.
+Capital One SWE internship already in hand". A listed company is guaranteed;
+an `exclude:` company is never sent; anyone else goes to src/employer_judge.py.
 
-WHY A LIST AND NOT A MODEL
+WHY A LIST FIRST, AND A MODEL ONLY FOR THE REST
 
-"Is Two Sigma better than Capital One?" is a stable judgement, not something a
-title can reveal, and the answer should not change between runs. A hand-kept
-list is deterministic, free, and auditable; `--audit-filter` prints the
-unlisted companies that had software postings so the list can be topped up.
+"Is Two Sigma better than Capital One?" is a stable judgement, and for the
+companies that matter most the answer is known: those are listed, so they are
+deterministic, free and never at the mercy of an API. The model covers the
+long tail no list can enumerate (startups especially), once per company, with
+its answer cached -- see employer_judge.py.
 
 WHY EXACT MATCHING
 
@@ -51,30 +53,47 @@ class Employers:
     """The compiled list. Construct via load()."""
 
     def __init__(self, cfg: dict | None = None):
-        self.names: dict[str, str] = {}   # normalised key -> display name
-        groups = (cfg or {}).get("employers") or {}
+        self.names: dict[str, str] = {}      # normalised key -> display name
+        self.groups: dict[str, list[str]] = {}  # group -> display names, in order
+        self.excluded: dict[str, str] = {}   # normalised key -> display name
+        cfg = cfg or {}
+        groups = cfg.get("employers") or {}
         for group, entries in groups.items():
-            for entry in entries or []:
-                if isinstance(entry, str):
-                    name, aliases = entry, []
-                elif isinstance(entry, dict) and len(entry) == 1:
-                    name, aliases = next(iter(entry.items()))
-                    aliases = aliases or []
-                else:
-                    raise ValueError(f"employers.{group}: bad entry {entry!r}")
+            for name, aliases in self._entries(entries, f"employers.{group}"):
+                self.groups.setdefault(group, []).append(name)
                 for spelling in dict.fromkeys([name, *aliases]):
-                    self._add(normalize(spelling), name, group)
+                    self._add(self.names, normalize(spelling), name, group)
+        for name, aliases in self._entries(cfg.get("exclude"), "exclude"):
+            for spelling in dict.fromkeys([name, *aliases]):
+                key = normalize(spelling)
+                if key in self.names:
+                    # Listed AND vetoed is a contradiction; refuse rather than
+                    # guess which one was meant.
+                    raise ValueError(f"exclude: {name!r} is also listed as "
+                                     f"{self.names[key]!r}")
+                self._add(self.excluded, key, name, "exclude")
 
-    def _add(self, key: str, name: str, group: str) -> None:
+    @staticmethod
+    def _entries(entries, where):
+        for entry in entries or []:
+            if isinstance(entry, str):
+                yield entry, []
+            elif isinstance(entry, dict) and len(entry) == 1:
+                name, aliases = next(iter(entry.items()))
+                yield name, aliases or []
+            else:
+                raise ValueError(f"{where}: bad entry {entry!r}")
+
+    def _add(self, table: dict, key: str, name: str, group: str) -> None:
         if not key:
             raise ValueError(f"employers.{group}: {name!r} normalises to nothing")
-        other = self.names.get(key)
+        other = table.get(key)
         if other is not None and other != name:
             # Fail loudly: two entries claiming one name means one of them is a
             # typo, and silently keeping either would hide the other.
             raise ValueError(
                 f"employers.{group}: {name!r} and {other!r} both normalise to {key!r}")
-        self.names[key] = name
+        table[key] = name
 
     def match(self, company: str) -> str:
         """The listed display name for this company, or '' if unlisted."""
@@ -82,6 +101,9 @@ class Employers:
 
     def listed(self, job) -> bool:
         return bool(self.match(job.company))
+
+    def is_excluded(self, company: str) -> bool:
+        return normalize(company) in self.excluded
 
 
 def load(path: Path = EMPLOYERS_PATH) -> Employers:

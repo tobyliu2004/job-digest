@@ -23,8 +23,8 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from . import (canonical, canonical_legacy, corpus, dedupe, email_render, employers,
-               migrate, relevance)
+from . import (canonical, canonical_legacy, corpus, dedupe, email_render,
+               employer_judge, employers, migrate, relevance)
 from .http import make_session
 from .models import Job, SourceResult
 from .scrapers import github_md, linkedin, simplify, simplify_repo
@@ -191,12 +191,26 @@ def _schedule(config: dict) -> dict:
 
 
 def send_targets(config: dict, now: datetime) -> dict[str, datetime]:
-    """Today's exact local send times, e.g. {'AM': 07:00, 'PM': 19:00}."""
-    am_hour, pm_hour = config.get("send_hours", [7, 19])
-    return {
-        "AM": now.replace(hour=am_hour, minute=0, second=0, microsecond=0),
-        "PM": now.replace(hour=pm_hour, minute=0, second=0, microsecond=0),
-    }
+    """Today's exact local send times, e.g. {'PM': 20:00} or {'AM': 07:00, 'PM': 19:00}.
+
+    Any number of hours works: each is labelled AM (before noon) or PM. The
+    label is also the state field the slot is recorded under (last_am_sent /
+    last_pm_sent), which is why going from two sends to one 20:00 send needed
+    no state migration. Two hours on the same side of noon would share a
+    label, so that is refused rather than silently merged.
+    """
+    targets: dict[str, datetime] = {}
+    for hour in config.get("send_hours", [20]):
+        slot = "AM" if int(hour) < 12 else "PM"
+        if slot in targets:
+            raise ValueError(f"send_hours: two {slot} hours {config['send_hours']!r} "
+                             f"- at most one before noon and one after")
+        targets[slot] = now.replace(hour=int(hour), minute=0, second=0, microsecond=0)
+    return targets
+
+
+def _latest_first(targets: dict[str, datetime]) -> list[str]:
+    return sorted(targets, key=targets.get, reverse=True)
 
 
 def window_slot(config: dict, now: datetime) -> str | None:
@@ -217,7 +231,8 @@ def window_slot(config: dict, now: datetime) -> str | None:
     prep = timedelta(minutes=sched.get("prep_minutes", 25))
     targets = send_targets(config, now)
 
-    for slot, deadline_key in (("PM", "pm_deadline"), ("AM", "am_deadline")):
+    for slot in _latest_first(targets):
+        deadline_key = f"{slot.lower()}_deadline"
         target = targets[slot]
         if now < target - prep:
             continue
@@ -295,7 +310,7 @@ def late_slot(config: dict, now: datetime, store) -> str | None:
     today = now.strftime("%Y-%m-%d")
     targets = send_targets(config, now)
     sent = {"AM": store.last_am_sent, "PM": store.last_pm_sent}
-    for slot in ("PM", "AM"):
+    for slot in _latest_first(targets):
         if now >= targets[slot]:
             return slot if sent[slot] != today else None
     return None
@@ -374,7 +389,7 @@ def run_label(now: datetime) -> str:
 # --------------------------------------------------------------------------
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Twice-daily job digest")
+    parser = argparse.ArgumentParser(description="Daily job digest")
     parser.add_argument("--dry-run", action="store_true", help="scrape and report; no email, no state write")
     parser.add_argument("--no-store", action="store_true", help="do not write state")
     parser.add_argument("--force", action="store_true", help="ignore the timezone gate")
@@ -405,6 +420,10 @@ def main() -> int:
                              "titles, to sample before paying for the full corpus")
     parser.add_argument("--from", dest="from_file", metavar="PATH",
                         help="read jobs from a --dump-jobs file instead of scraping")
+    parser.add_argument("--judge-employers", action="store_true",
+                        help="judge EVERY unlisted company with a live SWE posting "
+                             "(no per-run cap), save the verdicts, and print them. "
+                             "Sends nothing; with --dry-run, saves nothing")
     parser.add_argument("--no-hold", action="store_true",
                         help="send immediately instead of waiting for the target time")
     parser.add_argument("--check-stale", action="store_true",
@@ -441,7 +460,7 @@ def main() -> int:
     # Scheduled runs only send when a digest is due and hasn't gone out yet.
     scheduled = not (args.dry_run or args.force or args.verify_links
                      or args.catchup or args.migrate_keys or args.audit_filter
-                     or args.audit_classifier)
+                     or args.audit_classifier or args.judge_employers)
     slot = window_slot(config, now)
     late = False
     if scheduled:
@@ -504,11 +523,15 @@ def main() -> int:
     # Filters run per-source, BEFORE dedupe. See filter_results.
     judge = relevance.load(config)
     employer_list = employers.load()
+    verdicts = employer_judge.VerdictCache()
+    gate = employer_judge.EmployerGate(
+        employer_list, verdicts,
+        enabled=(config.get("employer_judge") or {}).get("enabled", True))
 
     # The audit judges RAW scraped jobs -- running it after the filters would
     # show an empty DROP list, because the drops already happened.
     if args.audit_filter:
-        return _run_audit(results, judge, employer_list)
+        return _run_audit(results, judge, employer_list, verdicts)
 
     if args.audit_classifier:
         return _run_classifier_audit(results, judge, args)
@@ -521,11 +544,23 @@ def main() -> int:
         results, dropped = filter_results(results, is_internship)
         log.info("Intern-only: dropped %d non-internship roles", dropped)
 
-    # Only employers at least as good as the Capital One offer in hand. Runs
-    # with the other filters, before dedupe, for the reason filter_results
-    # gives; like them, what it drops is never stored.
-    results, dropped = filter_results(results, employer_list.listed)
-    log.info("Employers: dropped %d posting(s) from unlisted companies", dropped)
+    if args.judge_employers:
+        return _run_judge_employers(results, gate, verdicts, save=not args.dry_run)
+
+    # Only employers at least as good as the Capital One offer in hand: the
+    # tier list is guaranteed, anyone else needs a cached "yes" from the
+    # employer judge. Runs with the other filters, before dedupe, for the
+    # reason filter_results gives; like them, what it drops is never stored --
+    # which is also why a company the judge could not reach this run simply
+    # comes back next run.
+    gate.prepare(results)
+    if not (args.dry_run or args.no_store):
+        verdicts.save()
+    note = gate.failure_note()
+    if note:
+        failures.append(note)
+    results, dropped = filter_results(results, gate.admit)
+    log.info("Employers: dropped %d posting(s) from unlisted or below-bar companies", dropped)
 
     # After the filters, so only rows that could be emailed cost a request.
     shortened = github_md.resolve_short_links(
@@ -706,12 +741,20 @@ def _digest_messages(jobs: list[Job], failures: list[str], label: str,
     with a long title, two locations and a salary is several times the size of
     a bare one.
     """
+    judged_ = employer_judge.is_judged
+
     def render(batch, extra_label, batch_failures):
-        direct = [j for j in batch if not j.indirect and j.relevance != relevance.MAYBE]
-        indirect = [j for j in batch if j.indirect and j.relevance != relevance.MAYBE]
         maybe = [j for j in batch if j.relevance == relevance.MAYBE]
-        return (email_render.render_html(direct, indirect, batch_failures, extra_label, maybe),
-                email_render.render_text(direct, indirect, batch_failures, extra_label, maybe))
+        rest = [j for j in batch if j.relevance != relevance.MAYBE]
+        # Judged-employer postings get their own section whatever their source,
+        # so it is always clear which rows were a model's call, not the list.
+        judged = [j for j in rest if judged_(j)]
+        direct = [j for j in rest if not j.indirect and not judged_(j)]
+        indirect = [j for j in rest if j.indirect and not judged_(j)]
+        return (email_render.render_html(direct, indirect, batch_failures, extra_label,
+                                         maybe, judged),
+                email_render.render_text(direct, indirect, batch_failures, extra_label,
+                                         maybe, judged))
 
     n_maybe = sum(1 for j in jobs if j.relevance == relevance.MAYBE)
     count = len(jobs) - n_maybe
@@ -727,8 +770,8 @@ def _digest_messages(jobs: list[Job], failures: list[str], label: str,
     # Sort before splitting so each part stays grouped by employer rather than
     # interleaving one company's roles across two emails, and so the Maybe
     # section lands together at the end rather than once per part.
-    ordered = sorted(jobs, key=lambda j: (j.relevance == relevance.MAYBE, j.indirect,
-                                          j.company.lower(), j.title.lower()))
+    ordered = sorted(jobs, key=lambda j: (j.relevance == relevance.MAYBE, judged_(j),
+                                          j.indirect, j.company.lower(), j.title.lower()))
     # Pack against a worst-case part label, since "part 9 of 9" is longer than
     # the plain label and the real send will carry it.
     batches = _pack(ordered, render, f"{label}  ·  part 88 of 88")
@@ -756,7 +799,7 @@ def _run_catchup(session, unique, failures, label, smtp_user, smtp_password, rec
     """One-time: email every currently-open job as a real link, in batches.
 
     Deliberately does NOT touch state/seen.json. The backlog is already
-    baselined there, so this send is a pure one-off and the twice-daily digest
+    baselined there, so this send is a pure one-off and the daily digest
     keeps working unchanged afterward -- it still only sends genuinely new jobs.
     """
     if not (smtp_user and smtp_password and recipient):
@@ -887,7 +930,47 @@ def _run_migration(results, failures, store, preview: bool) -> int:
     return 0
 
 
-def _run_audit(results, judge, employer_list=None) -> int:
+def _run_judge_employers(results, gate, verdicts, *, save: bool) -> int:
+    """--judge-employers: fill the verdict cache and show every decision.
+
+    Run once before the judge goes live, so the first scheduled digest does not
+    spend its send window judging a cold cache -- and so the YES list can be
+    reviewed (and vetoed via `exclude:`) before anything is emailed.
+    """
+    def progress(done, total):
+        print(f"  judged {done}/{total}", end="\r", flush=True)
+
+    gate.prepare(results, limit=None, progress=progress)
+    print(" " * 30, end="\r")
+    if save:
+        verdicts.save()
+
+    postings: dict[str, int] = {}
+    for result in results:
+        for job in result.jobs:
+            if not gate.employers.listed(job):
+                key = employers.normalize(job.company)
+                postings[key] = postings.get(key, 0) + 1
+
+    rows = [(e, postings.get(k, 0)) for k, e in verdicts.entries.items() if k in postings]
+    for label in ("yes", "no"):
+        group = sorted((r for r in rows if r[0]["verdict"] == label),
+                       key=lambda r: (-r[1], r[0]["name"].lower()))
+        print(f"\n{label.upper()}  ({len(group)} companies with live SWE postings)")
+        for entry, count in group:
+            flag = "  [EXCLUDED]" if gate.employers.is_excluded(entry["name"]) else ""
+            print(f"  {count:3}  {entry['name'][:34]:34} {entry['reason']}{flag}")
+
+    if gate.error:
+        print(f"\n{gate.deferred} compan{'y' if gate.deferred == 1 else 'ies'} "
+              f"not judged: {gate.error}")
+    print(f"\nNewly judged this run: {gate.newly_judged}. "
+          + ("Verdicts saved to state/employer_verdicts.json." if save
+             else "Dry run - verdicts NOT saved."))
+    return 1 if gate.deferred else 0
+
+
+def _run_audit(results, judge, employer_list=None, verdicts=None) -> int:
     """--audit-filter: show exactly what the relevance rules do, and why.
 
     Run this before turning the filter on. The SAVED section is the important
@@ -924,7 +1007,7 @@ def _run_audit(results, judge, employer_list=None) -> int:
                 print(f"        {job.apply_url}")
 
     if employer_list is not None:
-        _print_unlisted_employers(results, judge, employer_list)
+        _print_unlisted_employers(results, judge, employer_list, verdicts)
 
     total = sum(counts.values())
     print(f"\nSUMMARY  {total} judged | keep {counts[relevance.KEEP]} | "
@@ -934,11 +1017,12 @@ def _run_audit(results, judge, employer_list=None) -> int:
     return 0
 
 
-def _print_unlisted_employers(results, judge, employer_list) -> None:
-    """Companies the employer list dropped that had a role the title rules keep.
+def _print_unlisted_employers(results, judge, employer_list, verdicts=None) -> None:
+    """Unlisted companies that had a role the title rules keep, with each one's
+    cached judge verdict (yes = emailed in the judged section; no / ? = dropped).
 
-    Terminal only -- the email never mentions unlisted companies. This is the
-    list to skim now and then for a company worth adding to employers.yaml.
+    Terminal only. Skim it for a company worth promoting into the tier list or
+    vetoing via `exclude:`.
     """
     unlisted: dict[str, list[str]] = {}
     for result in results:
@@ -949,9 +1033,12 @@ def _print_unlisted_employers(results, judge, employer_list) -> None:
     if not unlisted:
         return
     print("\nUNLISTED employers with a role that passed the title rules "
-          "(dropped; add to config/employers.yaml to receive them)")
+          "(verdict: yes = judged section, no/? = dropped, x = excluded)")
     for company, titles in sorted(unlisted.items(), key=lambda kv: (-len(kv[1]), kv[0].lower())):
-        print(f"      {len(titles):3}  {company[:34]:34} e.g. {titles[0][:56]}")
+        entry = verdicts.get(company) if verdicts else None
+        mark = "x" if employer_list.is_excluded(company) else \
+            (entry["verdict"] if entry else "?")
+        print(f"      {len(titles):3}  {mark:3} {company[:34]:34} e.g. {titles[0][:56]}")
 
 
 def _run_classifier_audit(results, judge, args) -> int:

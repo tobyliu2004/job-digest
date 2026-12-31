@@ -29,11 +29,8 @@ def job(company):
     ("D. E. Shaw", "D. E. Shaw"),
     ("D. E. Shaw & Co.", "D. E. Shaw"),
     ("DE Shaw", "D. E. Shaw"),
-    ("JPMorganChase", "JPMorgan Chase"),
-    ("JP Morgan Chase", "JPMorgan Chase"),
     ("Susquehanna International Group (SIG)", "Susquehanna"),
     ("Susquehanna Investment Group", "Susquehanna"),
-    ("HPR (Hyannis Port Research)", "Hyannis Port Research"),
     ("Jump Trading Group", "Jump Trading"),
     ("Palantir Technologies", "Palantir"),
     ("Amazon Web Services (AWS)", "Amazon"),
@@ -42,8 +39,11 @@ def job(company):
     ("Tower Research", "Tower Research Capital"),
     ("Old Mission", "Old Mission Capital"),
     ("Cubist Systematic Strategies", "Point72"),
-    ("Rivian and Volkswagen Group Technologies", "Rivian"),
-    ("Saronic Technologies", "Saronic"),
+    # Spellings for the tier-list additions of 2026-12-31.
+    ("TGS", "TGS Management Company"),
+    ("Everpure", "Pure Storage"),
+    ("Arista", "Arista Networks"),
+    ("Mistral", "Mistral AI"),
 ])
 def test_source_spellings_match_their_entry(spelling, name, listed):
     assert listed.match(spelling) == name
@@ -94,3 +94,36 @@ class TestConfigValidation:
 
     def test_the_shipped_list_loads(self, listed):
         assert len(listed.names) > 100
+
+
+# ---------------------------------------------------------------------------
+# The tier list (2026-12-31) and the exclude veto.
+# ---------------------------------------------------------------------------
+
+def test_three_tiers_load(listed):
+    assert set(listed.groups) == {"tier_s", "tier_1", "tier_2"}
+    assert len(listed.groups["tier_s"]) == 33
+    assert len(listed.groups["tier_1"]) == 24
+
+
+@pytest.mark.parametrize("company", [
+    # Moved off the guaranteed list: these now need a "yes" from the judge.
+    "Tesla", "SpaceX", "JPMorgan Chase", "Goldman Sachs", "Rivian", "IBM",
+    "Target", "Walmart", "Visa", "Mastercard", "American Express", "Cisco",
+    "Uber Freight",
+])
+def test_off_list_companies_go_to_the_judge(company, listed):
+    assert not listed.match(company)
+
+
+def test_exclude_is_its_own_table():
+    e = employers.Employers({"employers": {"a": ["Stripe"]},
+                             "exclude": [{"Acme Corp": ["Acme"]}]})
+    assert e.is_excluded("Acme") and e.is_excluded("Acme Corp, Inc.")
+    assert not e.is_excluded("Stripe")
+    assert not e.listed(job("Acme"))
+
+
+def test_listed_and_excluded_at_once_fails_loudly():
+    with pytest.raises(ValueError):
+        employers.Employers({"employers": {"a": ["Stripe"]}, "exclude": ["Stripe"]})

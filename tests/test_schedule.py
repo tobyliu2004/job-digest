@@ -264,3 +264,77 @@ class TestCheckStale:
         store = FakeStore(pm="2026-07-22")
         assert _check_stale(store, at(20), max_age_days=1) == 1
         assert _check_stale(store, at(20), max_age_days=5) == 0
+
+
+# ---------------------------------------------------------------------------
+# One digest a day at 20:00 -- the live configuration since 2026-12-31.
+# The two-slot tests above still pass against the same code, which is what
+# keeps "back to two a day" a one-line config change.
+# ---------------------------------------------------------------------------
+
+ONE_CFG = {
+    "send_hours": [20],
+    "timezone": "America/New_York",
+    "schedule": {
+        "prep_minutes": 25,
+        "max_hold_minutes": 45,
+        "am_deadline": "12:00",
+        "pm_deadline": "23:30",
+        "late_send": True,
+    },
+}
+
+
+def test_one_slot_targets():
+    assert send_targets(ONE_CFG, at(19, 40)) == {"PM": at(20, 0)}
+
+
+@pytest.mark.parametrize(
+    "desc,now,store,expected",
+    [
+        # The 19:47 cron-job.org trigger lands here and holds for 20:00.
+        ("19:47 prep window", at(19, 47), FakeStore(), "PM"),
+        ("19:35 window opens", at(19, 35), FakeStore(), "PM"),
+        ("19:20 too early", at(19, 20), FakeStore(), None),
+        # A leftover 06:47 / 18:47 trigger must be harmless, not a stray email.
+        ("06:47 old morning trigger", at(6, 47), FakeStore(), None),
+        ("18:47 old evening trigger", at(18, 47), FakeStore(), None),
+        ("noon, nothing due yet", at(12), FakeStore(), None),
+        ("21:00 delayed, unsent", at(21), FakeStore(), "PM"),
+        ("21:00, already sent", at(21), FakeStore(pm=TODAY), None),
+        # Past the deadline, late_send still delivers rather than go silent.
+        ("23:59 late, unsent", at(23, 59), FakeStore(), "PM"),
+        ("23:59, already sent", at(23, 59), FakeStore(pm=TODAY), None),
+        # A stale AM date from the two-a-day era must not matter.
+        ("old am date is ignored", at(19, 47), FakeStore(am="2026-12-31"), "PM"),
+    ],
+)
+def test_one_slot_due(desc, now, store, expected):
+    assert due_slot(ONE_CFG, now, store) == expected, desc
+
+
+def test_one_slot_late_is_flagged_late():
+    assert window_slot(ONE_CFG, at(23, 59)) is None
+    assert window_slot(ONE_CFG, at(19, 47)) == "PM"
+
+
+def test_one_slot_holds_until_eight():
+    delay, calls = TestHold()._slept(at(19, 47), "PM", cfg=ONE_CFG)
+    assert delay == 13 * 60 and calls == [13 * 60]
+
+
+def test_one_slot_marks_pm():
+    store = FakeStore()
+    mark_slot_sent(store, due_slot(ONE_CFG, at(19, 47), store), at(19, 47))
+    assert store.last_pm_sent == TODAY and store.last_am_sent == ""
+
+
+def test_heartbeat_with_one_send_a_day():
+    """21:30 heartbeat after a 20:00 send; yesterday's still counts."""
+    assert _check_stale(FakeStore(pm=TODAY), at(21, 30)) == 0
+    assert _check_stale(FakeStore(pm="2026-07-24"), at(21, 30)) == 0
+
+
+def test_two_hours_on_one_side_of_noon_are_refused():
+    with pytest.raises(ValueError):
+        send_targets({"send_hours": [19, 20]}, at(12))

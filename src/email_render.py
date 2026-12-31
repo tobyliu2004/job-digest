@@ -115,6 +115,10 @@ def _job_html(entry) -> str:
     if job.relevance_rule:
         note = (f'<div style="font:400 11px/1.5 -apple-system,sans-serif;color:{_MUTED};'
                 f'margin-top:3px;">filtered: {_esc(job.relevance_rule)}</div>')
+    reason = job.extra.get("employer_reason") if job.extra.get("employer_source") == "judged" else ""
+    if reason:
+        note += (f'<div style="font:italic 400 12px/1.5 -apple-system,sans-serif;color:{_MUTED};'
+                 f'margin-top:3px;">why: {_esc(reason)}</div>')
 
     return f"""
     <tr>
@@ -169,10 +173,16 @@ def _section_html(title: str, subtitle: str, jobs: list) -> str:
   </table>"""
 
 
+JUDGED_TITLE = "Not on your list \u2014 judged \u2265 Capital One"
+JUDGED_SUBTITLE = ("A model judged each employer at least as strong as the Capital One "
+                   "SWE internship. Veto one via exclude: in config/employers.yaml.")
+
+
 def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
-                run_label: str, maybe_jobs: list = ()) -> str:
+                run_label: str, maybe_jobs: list = (), judged_jobs: list = ()) -> str:
     maybe_jobs = list(maybe_jobs)
-    total = len(direct_jobs) + len(linkedin_jobs)
+    judged_jobs = list(judged_jobs)
+    total = len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs)
 
     if total == 0 and not maybe_jobs:
         body = f"""
@@ -185,6 +195,8 @@ def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
     else:
         body = _section_html(
             "Direct Apply", "Links go straight to the employer's application page.", direct_jobs
+        ) + _section_html(
+            JUDGED_TITLE, JUDGED_SUBTITLE, judged_jobs,
         ) + _section_html(
             "LinkedIn",
             "LinkedIn hides employer apply links from logged-out visitors, so these open on LinkedIn.",
@@ -231,9 +243,11 @@ def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
 
 
 def render_text(direct_jobs: list, linkedin_jobs: list, failures: list[str],
-                run_label: str, maybe_jobs: list = ()) -> str:
+                run_label: str, maybe_jobs: list = (), judged_jobs: list = ()) -> str:
     maybe_jobs = list(maybe_jobs)
-    lines = [f"{len(direct_jobs) + len(linkedin_jobs)} new postings", run_label, ""]
+    judged_jobs = list(judged_jobs)
+    lines = [f"{len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs)} new postings",
+             run_label, ""]
 
     def block(title: str, jobs: list):
         if not jobs:
@@ -250,16 +264,19 @@ def render_text(direct_jobs: list, linkedin_jobs: list, failures: list[str],
                 lines.append(f"  {meta}")
             if job.relevance_rule:
                 lines.append(f"  filtered: {job.relevance_rule}")
+            if job.extra.get("employer_source") == "judged" and job.extra.get("employer_reason"):
+                lines.append(f"  why: {job.extra['employer_reason']}")
             for posting in entry.postings:
                 prefix = f"  [{_short_location(posting.location)}] " if len(entry.postings) > 1 else "  "
                 lines.append(f"{prefix}{posting.apply_url}")
             lines.append("")
 
     block("Direct Apply", direct_jobs)
+    block(JUDGED_TITLE, judged_jobs)
     block("LinkedIn (opens on LinkedIn)", linkedin_jobs)
     block("Maybe (off-domain or restricted -- review)", maybe_jobs)
 
-    if not direct_jobs and not linkedin_jobs and not maybe_jobs:
+    if not direct_jobs and not linkedin_jobs and not maybe_jobs and not judged_jobs:
         lines.append("No new postings this run.")
         lines.append("")
 
