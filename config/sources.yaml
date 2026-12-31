@@ -96,7 +96,9 @@ intern_only: true
 # only, with a footer note. false = tier list only, no API calls.
 # ----------------------------------------------------------------------------
 employer_judge:
-  enabled: true
+  # Off since 2026-12-31: no ANTHROPIC_API_KEY secret, by choice. Tier list
+  # only. To turn on: add the secret, set true, push.
+  enabled: false
 
 # ----------------------------------------------------------------------------
 # Relevance -- is this a SOFTWARE job? (intern_only above asks a different
