@@ -548,6 +548,22 @@ github_lists:
       path: NEW_GRAD_USA.md
 
 # ----------------------------------------------------------------------------
+# Direct Consideration (zero2sudo newsletter) -- read from the digest's Gmail
+#
+# Lands 2-3 times a week around 12:15 ET. Read over IMAP with the existing
+# GMAIL_USER / GMAIL_APP_PASSWORD (same inbox), read-only. SWE internships and
+# SWE/quant programs are kept from ANY company and get their own email section;
+# new grad, PhD, PM, design and hardware are dropped. See
+# src/scrapers/direct_consideration.py. lookback_days is generous so a failed
+# run is caught up later; already-sent items are deduplicated as usual.
+# ----------------------------------------------------------------------------
+direct_consideration:
+  enabled: true
+  sender: hello@email.directconsideration.com
+  lookback_days: 7
+  mailboxes: ["[Gmail]/All Mail", "[Gmail]/Trash"]
+
+# ----------------------------------------------------------------------------
 # LinkedIn
 #
 # The logged-out guest API works, but LinkedIn gates the external apply URL

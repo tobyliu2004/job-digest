@@ -119,6 +119,9 @@ def _job_html(entry) -> str:
     if reason:
         note += (f'<div style="font:italic 400 12px/1.5 -apple-system,sans-serif;color:{_MUTED};'
                  f'margin-top:3px;">why: {_esc(reason)}</div>')
+    if job.extra.get("note"):
+        note += (f'<div style="font:400 12px/1.5 -apple-system,sans-serif;color:{_MUTED};'
+                 f'margin-top:3px;">{_esc(job.extra["note"])}</div>')
 
     return f"""
     <tr>
@@ -174,15 +177,20 @@ def _section_html(title: str, subtitle: str, jobs: list) -> str:
 
 
 JUDGED_TITLE = "Not on your list \u2014 judged \u2265 Capital One"
+CURATED_TITLE = "From Direct Consideration"
+CURATED_SUBTITLE = ("SWE internships and programs from the zero2sudo newsletter, any "
+                    "company: the curator's pick, not your tier list.")
 JUDGED_SUBTITLE = ("A model judged each employer at least as strong as the Capital One "
                    "SWE internship. Veto one via exclude: in config/employers.yaml.")
 
 
 def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
-                run_label: str, maybe_jobs: list = (), judged_jobs: list = ()) -> str:
+                run_label: str, maybe_jobs: list = (), judged_jobs: list = (),
+                curated_jobs: list = ()) -> str:
     maybe_jobs = list(maybe_jobs)
     judged_jobs = list(judged_jobs)
-    total = len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs)
+    curated_jobs = list(curated_jobs)
+    total = len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs) + len(curated_jobs)
 
     if total == 0 and not maybe_jobs:
         body = f"""
@@ -197,6 +205,8 @@ def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
             "Direct Apply", "Links go straight to the employer's application page.", direct_jobs
         ) + _section_html(
             JUDGED_TITLE, JUDGED_SUBTITLE, judged_jobs,
+        ) + _section_html(
+            CURATED_TITLE, CURATED_SUBTITLE, curated_jobs,
         ) + _section_html(
             "LinkedIn",
             "LinkedIn hides employer apply links from logged-out visitors, so these open on LinkedIn.",
@@ -243,11 +253,13 @@ def render_html(direct_jobs: list, linkedin_jobs: list, failures: list[str],
 
 
 def render_text(direct_jobs: list, linkedin_jobs: list, failures: list[str],
-                run_label: str, maybe_jobs: list = (), judged_jobs: list = ()) -> str:
+                run_label: str, maybe_jobs: list = (), judged_jobs: list = (),
+                curated_jobs: list = ()) -> str:
     maybe_jobs = list(maybe_jobs)
     judged_jobs = list(judged_jobs)
-    lines = [f"{len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs)} new postings",
-             run_label, ""]
+    curated_jobs = list(curated_jobs)
+    shown = len(direct_jobs) + len(linkedin_jobs) + len(judged_jobs) + len(curated_jobs)
+    lines = [f"{shown} new postings", run_label, ""]
 
     def block(title: str, jobs: list):
         if not jobs:
@@ -266,6 +278,8 @@ def render_text(direct_jobs: list, linkedin_jobs: list, failures: list[str],
                 lines.append(f"  filtered: {job.relevance_rule}")
             if job.extra.get("employer_source") == "judged" and job.extra.get("employer_reason"):
                 lines.append(f"  why: {job.extra['employer_reason']}")
+            if job.extra.get("note"):
+                lines.append(f"  {job.extra['note']}")
             for posting in entry.postings:
                 prefix = f"  [{_short_location(posting.location)}] " if len(entry.postings) > 1 else "  "
                 lines.append(f"{prefix}{posting.apply_url}")
@@ -273,10 +287,11 @@ def render_text(direct_jobs: list, linkedin_jobs: list, failures: list[str],
 
     block("Direct Apply", direct_jobs)
     block(JUDGED_TITLE, judged_jobs)
+    block(CURATED_TITLE, curated_jobs)
     block("LinkedIn (opens on LinkedIn)", linkedin_jobs)
     block("Maybe (off-domain or restricted -- review)", maybe_jobs)
 
-    if not direct_jobs and not linkedin_jobs and not maybe_jobs and not judged_jobs:
+    if not shown and not maybe_jobs:
         lines.append("No new postings this run.")
         lines.append("")
 

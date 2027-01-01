@@ -27,7 +27,7 @@ from . import (canonical, canonical_legacy, corpus, dedupe, email_render,
                employer_judge, employers, migrate, relevance)
 from .http import make_session
 from .models import Job, SourceResult
-from .scrapers import github_md, linkedin, simplify, simplify_repo
+from .scrapers import direct_consideration, github_md, linkedin, simplify, simplify_repo
 from .store import SeenStore
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +95,15 @@ def collect(session, config: dict) -> list[SourceResult]:
                 log.error("%s failed: %s", source["name"], exc)
                 results.append(SourceResult(source["name"], ok=False, error=str(exc)))
 
+    dc_cfg = config.get("direct_consideration", {})
+    if dc_cfg.get("enabled", False):
+        name = direct_consideration.SOURCE
+        try:
+            results.append(SourceResult(name, direct_consideration.fetch(session, dc_cfg)))
+        except Exception as exc:
+            log.error("%s failed: %s", name, exc)
+            results.append(SourceResult(name, ok=False, error=str(exc)))
+
     li_cfg = config.get("linkedin", {})
     if li_cfg.get("enabled", True):
         try:
@@ -150,7 +159,11 @@ def filter_results(results: list[SourceResult], predicate) -> tuple[list[SourceR
     dropped = 0
     out = []
     for result in results:
-        kept = [j for j in result.jobs if predicate(j)]
+        # Curated postings (the Direct Consideration newsletter) were already
+        # judged by the curator and by their own scraper's rules, so the
+        # role / employer filters do not apply to them.
+        kept = [j for j in result.jobs
+                if j.extra.get(direct_consideration.CURATED_KEY) or predicate(j)]
         dropped += len(result.jobs) - len(kept)
         out.append(SourceResult(result.name, kept, result.ok, result.error))
     return out, dropped
@@ -503,8 +516,11 @@ def main() -> int:
     # SimplifyJobs repo switched its README to HTML tables and the markdown
     # parser returned 0 jobs silently (see scrapers/simplify_repo.py). Every
     # healthy source returns 50+ postings, so zero means broken, not empty.
+    # Sources that are legitimately empty on most runs (a newsletter that
+    # lands two or three times a week) are exempt.
+    may_be_empty = {direct_consideration.SOURCE}
     for result in results:
-        if result.ok and not result.jobs:
+        if result.ok and not result.jobs and result.name not in may_be_empty:
             log.warning("  %-28s returned 0 postings - likely broken", result.name)
             failures.append(f"{result.name}: returned 0 postings (source may have "
                             f"changed format)")
@@ -743,18 +759,24 @@ def _digest_messages(jobs: list[Job], failures: list[str], label: str,
     """
     judged_ = employer_judge.is_judged
 
+    def curated_(j):
+        return j.source == direct_consideration.SOURCE
+
     def render(batch, extra_label, batch_failures):
         maybe = [j for j in batch if j.relevance == relevance.MAYBE]
         rest = [j for j in batch if j.relevance != relevance.MAYBE]
-        # Judged-employer postings get their own section whatever their source,
-        # so it is always clear which rows were a model's call, not the list.
+        # Judged-employer and newsletter postings get their own sections
+        # whatever else is true of them, so it is always clear where a row
+        # came from: the tier list, a model's call, or the curator's pick.
+        curated = [j for j in rest if curated_(j)]
+        rest = [j for j in rest if not curated_(j)]
         judged = [j for j in rest if judged_(j)]
         direct = [j for j in rest if not j.indirect and not judged_(j)]
         indirect = [j for j in rest if j.indirect and not judged_(j)]
         return (email_render.render_html(direct, indirect, batch_failures, extra_label,
-                                         maybe, judged),
+                                         maybe, judged, curated),
                 email_render.render_text(direct, indirect, batch_failures, extra_label,
-                                         maybe, judged))
+                                         maybe, judged, curated))
 
     n_maybe = sum(1 for j in jobs if j.relevance == relevance.MAYBE)
     count = len(jobs) - n_maybe
@@ -770,8 +792,9 @@ def _digest_messages(jobs: list[Job], failures: list[str], label: str,
     # Sort before splitting so each part stays grouped by employer rather than
     # interleaving one company's roles across two emails, and so the Maybe
     # section lands together at the end rather than once per part.
-    ordered = sorted(jobs, key=lambda j: (j.relevance == relevance.MAYBE, judged_(j),
-                                          j.indirect, j.company.lower(), j.title.lower()))
+    ordered = sorted(jobs, key=lambda j: (j.relevance == relevance.MAYBE, curated_(j),
+                                          judged_(j), j.indirect, j.company.lower(),
+                                          j.title.lower()))
     # Pack against a worst-case part label, since "part 9 of 9" is longer than
     # the plain label and the real send will carry it.
     batches = _pack(ordered, render, f"{label}  ·  part 88 of 88")
