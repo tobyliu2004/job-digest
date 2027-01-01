@@ -571,7 +571,11 @@ direct_consideration:
 # rendered in their own clearly-labelled email section.
 # ----------------------------------------------------------------------------
 linkedin:
-  enabled: true
+  # OFF since 2026-12-31, at Toby's request: LinkedIn's guest API throttles
+  # GitHub runners (the yellow "unavailable" box), its links open on LinkedIn
+  # rather than the employer, and nearly everything it found was already in
+  # the direct-link sources. Set true to bring it back; nothing else changes.
+  enabled: false
   keywords: software engineer intern
   f_E: "1"          # experience level: internship
   # 48h, not 24h, since the digest went to once a day (2026-12-31). With one
